@@ -18,6 +18,7 @@
 #define SRC_TRACING_SERVICE_TRACING_SERVICE_STRUCTS_H_
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -31,6 +32,8 @@
 #include "perfetto/ext/tracing/core/tracing_service.h"
 #include "perfetto/tracing/core/data_source_config.h"
 #include "perfetto/tracing/core/data_source_descriptor.h"
+#include "src/protovm/vm.h"
+#include "src/tracing/service/trace_buffer.h"
 
 // This file contains common structs that are part of TracingServiceImpl and are
 // used across its various parts (e.g. tracing_service_session.cc,
@@ -53,11 +56,27 @@ struct TriggerInfo {
   uint64_t trigger_delay_ms = 0;
 };
 
+// Represents a ProtoVM instance and some metadata
+struct Vm {
+  std::unique_ptr<protovm::Vm> instance;
+  std::string data_source_name;
+  uint32_t program_version;
+  uint32_t memory_limit_kb;
+};
+
+// Represents a buffer and the set of ProtoVMs used to process the overwritten
+// packets
+struct BufferAndProtoVms {
+  std::unique_ptr<TraceBuffer> buffer;
+  std::vector<std::unique_ptr<Vm>> vms;
+  std::multimap<ProducerID, Vm*> producer_to_vm;
+};
+
 struct PendingClone {
   size_t pending_flush_cnt = 0;
   // This vector might not be populated all at once. Some buffers might be
   // nullptr while flushing is not done.
-  std::vector<std::unique_ptr<TraceBuffer>> buffers;
+  std::vector<BufferAndProtoVms> buffer_and_vms;
   std::vector<int64_t> buffer_cloned_timestamps;
   bool flush_failed = false;
   base::WeakPtr<ConsumerEndpointImpl> weak_consumer;

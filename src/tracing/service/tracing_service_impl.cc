@@ -93,6 +93,7 @@
 #include "perfetto/ext/tracing/core/trace_packet.h"
 #include "perfetto/ext/tracing/core/trace_writer.h"
 #include "perfetto/ext/tracing/core/tracing_service.h"
+#include "perfetto/protozero/field.h"
 #include "perfetto/protozero/scattered_heap_buffer.h"
 #include "perfetto/protozero/static_buffer.h"
 #include "perfetto/tracing/core/flush_flags.h"
@@ -101,6 +102,7 @@
 #include "protos/perfetto/config/trace_config.gen.h"
 #include "src/android_stats/perfetto_atoms.h"
 #include "src/android_stats/statsd_logging_helper.h"
+#include "src/protovm/vm.h"
 #include "src/protozero/filtering/message_filter.h"
 #include "src/protozero/filtering/string_filter.h"
 #include "src/tracing/core/shared_memory_arbiter_impl.h"
@@ -120,7 +122,9 @@
 #include "protos/perfetto/common/builtin_clock.pbzero.h"
 #include "protos/perfetto/common/system_info.pbzero.h"
 #include "protos/perfetto/common/trace_stats.pbzero.h"  // IWYU pragma: keep
+#include "protos/perfetto/config/protovm/protovm_config.gen.h"
 #include "protos/perfetto/config/trace_config.pbzero.h"
+#include "protos/perfetto/protovm/vm_program.gen.h"
 #include "protos/perfetto/trace/clock_snapshot.pbzero.h"
 #include "protos/perfetto/trace/perfetto/trace_provenance.pbzero.h"
 #include "protos/perfetto/trace/perfetto/tracing_service_event.pbzero.h"
@@ -1237,7 +1241,27 @@ base::Status TracingServiceImpl::EnableTracing(ConsumerEndpointImpl* consumer,
       did_allocate_all_buffers = false;  // We ran out of IDs.
       break;
     }
+    // Allocate BufferAndProtoVms entry in the map
     tracing_session->buffers_index.push_back(global_id);
+    auto it_and_inserted =
+        buffers_.emplace(std::piecewise_construct, std::make_tuple(global_id),
+                         std::make_tuple());
+    PERFETTO_DCHECK(it_and_inserted.second);  // buffers_.count(global_id) == 0.
+    // Populate BufferAndProtoVms entry with the ProtoVMs
+    bool has_ds_with_protovm = false;
+    for (const TraceConfig::DataSource& cfg_data_source : cfg.data_sources()) {
+      if (cfg_data_source.config().target_buffer() != i)
+        continue;
+      if (!cfg_data_source.config().has_protovm_config())
+        continue;
+      auto [ds_begin, ds_end] =
+          data_sources_.equal_range(cfg_data_source.config().name());
+      for (auto it = ds_begin; it != ds_end; ++it) {
+        MaybeSetUpProtoVm(cfg_data_source, it->second.descriptor, global_id,
+                          it->second.producer_id);
+      }
+      has_ds_with_protovm = true;
+    }
     // TraceBuffer size is limited to 32-bit.
     const uint32_t buf_size_kb = buffer_cfg.size_kb();
     const uint64_t buf_size_bytes = buf_size_kb * static_cast<uint64_t>(1024);
@@ -1254,10 +1278,27 @@ base::Status TracingServiceImpl::EnableTracing(ConsumerEndpointImpl* consumer,
         buffer_cfg.fill_policy() == TraceConfig::BufferConfig::DISCARD
             ? TraceBuffer::kDiscard
             : TraceBuffer::kOverwrite;
+    // Populate BufferAndProtoVms entry with the buffer
+    if (has_ds_with_protovm && buffer_cfg.experimental_mode() !=
+                                   TraceConfig::BufferConfig::TRACE_BUFFER_V2) {
+      PERFETTO_ELOG(
+          "Data sources with ProtoVM must use the experimental trace buffer "
+          "V2");
+    }
     std::unique_ptr<TraceBuffer> new_buffer;
     switch (buffer_cfg.experimental_mode()) {
       case TraceConfig::BufferConfig::TRACE_BUFFER_V2:
-        new_buffer = TraceBufferV2::Create(buf_size, policy);
+        if (has_ds_with_protovm) {
+          TraceBufferV2::PacketOverwriteCallback packet_overwrite_callback =
+              [this, &buffer_and_vms = it_and_inserted.first->second](
+                  const TracePacket& packet, ProducerID producer_id) {
+                OnTracePacketOverwrite(buffer_and_vms, packet, producer_id);
+              };
+          new_buffer = TraceBufferV2::Create(
+              buf_size, policy, std::move(packet_overwrite_callback));
+        } else {
+          new_buffer = TraceBufferV2::Create(buf_size, policy);
+        }
         break;
       case TraceConfig::BufferConfig::TRACE_BUFFER_V2_SHADOW_MODE:
         new_buffer = TraceBufferV1WithV2Shadow::Create(buf_size, policy);
@@ -1266,13 +1307,11 @@ base::Status TracingServiceImpl::EnableTracing(ConsumerEndpointImpl* consumer,
         new_buffer = TraceBufferV1::Create(buf_size, policy);
         break;
     }
-    auto it_and_inserted = buffers_.emplace(global_id, std::move(new_buffer));
-    PERFETTO_DCHECK(it_and_inserted.second);  // buffers_.count(global_id) == 0.
-    std::unique_ptr<TraceBuffer>& trace_buffer = it_and_inserted.first->second;
-    if (!trace_buffer) {
+    if (!new_buffer) {
       did_allocate_all_buffers = false;
       break;
     }
+    it_and_inserted.first->second.buffer = std::move(new_buffer);
   }
 
   // This can happen if either:
@@ -2760,6 +2799,8 @@ std::vector<TracePacket> TracingServiceImpl::ReadBuffers(
     MaybeEmitRemoteClockSync(tracing_session, &packets);
   }
 
+  MaybeEmitProtoVmInstances(tracing_session, &packets);
+
   size_t packets_bytes = 0;  // SUM(slice.size() for each slice in |packets|).
 
   // Add up size for packets added by the Maybe* calls above.
@@ -2777,7 +2818,7 @@ std::vector<TracePacket> TracingServiceImpl::ReadBuffers(
       PERFETTO_DFATAL("Buffer not found.");
       continue;
     }
-    TraceBuffer& tbuf = *tbuf_iter->second;
+    TraceBuffer& tbuf = *tbuf_iter->second.buffer;
     tbuf.BeginRead();
     while (!did_hit_threshold) {
       TracePacket packet;
@@ -3088,6 +3129,69 @@ void TracingServiceImpl::FreeBuffers(TracingSessionID tsid,
 #endif
 }
 
+void TracingServiceImpl::MaybeSetUpProtoVm(
+    const TraceConfig::DataSource& cfg_data_source,
+    const DataSourceDescriptor& desc,
+    BufferID buffer_id,
+    ProducerID producer_id) {
+  if (!desc.has_protovm_program()) {
+    return;
+  }
+  if (!cfg_data_source.config().has_protovm_config()) {
+    PERFETTO_ELOG(
+        "Received ProtoVM program from data souce instance (ProducerID: %d, "
+        "Data source name: %s), but the data source config doesn't specify a "
+        "ProtoVM config.",
+        producer_id, cfg_data_source.config().name().c_str());
+    return;
+  }
+  if (!desc.protovm_program().has_version()) {
+    PERFETTO_ELOG(
+        "Received ProtoVM program from data source instance (ProducerID: %d, "
+        "Data source name: %s) without a version number",
+        producer_id, cfg_data_source.config().name().c_str());
+    return;
+  }
+  if (!cfg_data_source.config().protovm_config().has_memory_limit_kb()) {
+    PERFETTO_ELOG(
+        "ProtoVM config for data source %s doesn't specify a memory limit",
+        cfg_data_source.config().name().c_str());
+    return;
+  }
+  // Look up BufferAndProtoVms
+  auto it = buffers_.find(buffer_id);
+  PERFETTO_CHECK(it != buffers_.cend());
+  BufferAndProtoVms& buffer_and_vms = it->second;
+  // Re-use already-existing ProtoVM instance, if any.
+  auto vm_it = std::find_if(
+      buffer_and_vms.vms.cbegin(), buffer_and_vms.vms.cend(),
+      [&desc](const std::unique_ptr<Vm>& vm) {
+        return vm->data_source_name == desc.name() &&
+               vm->program_version == desc.protovm_program().version();
+      });
+  if (vm_it != buffer_and_vms.vms.cend()) {
+    buffer_and_vms.producer_to_vm.emplace(producer_id, vm_it->get());
+    return;
+  }
+  // Instantiate new ProtoVM
+  auto program_serialized = desc.protovm_program().SerializeAsArray();
+  protozero::ConstBytes program_bytes{program_serialized.data(),
+                                      program_serialized.size()};
+  std::unique_ptr<Vm> vm = std::make_unique<Vm>();
+  vm->memory_limit_kb =
+      cfg_data_source.config().protovm_config().memory_limit_kb();
+  vm->instance =
+      std::make_unique<protovm::Vm>(program_bytes, vm->memory_limit_kb * 1024);
+  if (!vm->instance) {
+    PERFETTO_ELOG("Failed to allocate ProtoVM");
+    return;
+  }
+  vm->data_source_name = desc.name();
+  vm->program_version = desc.protovm_program().version();
+  buffer_and_vms.producer_to_vm.emplace(producer_id, vm.get());
+  buffer_and_vms.vms.push_back(std::move(vm));
+}
+
 void TracingServiceImpl::RegisterDataSource(ProducerID producer_id,
                                             const DataSourceDescriptor& desc) {
   PERFETTO_DCHECK_THREAD(thread_checker_);
@@ -3123,15 +3227,16 @@ void TracingServiceImpl::RegisterDataSource(ProducerID producer_id,
   auto reg_ds = data_sources_.emplace(desc.name(),
                                       RegisteredDataSource{producer_id, desc});
 
-  // If there are existing tracing sessions, we need to check if the new
-  // data source is enabled by any of them.
+  // If there are existing tracing sessions, we need to check if:
+  // - The new data source is enabled by any of them.
+  // - The producer has to be attached to any already-running ProtoVM.
   for (auto& iter : tracing_sessions_) {
     TracingSession& tracing_session = iter.second;
     if (tracing_session.state != TracingSession::STARTED &&
         tracing_session.state != TracingSession::CONFIGURED) {
       continue;
     }
-
+    // Check if data source instance has to be started
     TraceConfig::ProducerConfig producer_config;
     for (const auto& config : tracing_session.config.producers()) {
       if (producer->name_ == config.producer_name()) {
@@ -3147,6 +3252,20 @@ void TracingServiceImpl::RegisterDataSource(ProducerID producer_id,
           cfg_data_source, producer_config, reg_ds->second, &tracing_session);
       if (ds_inst && tracing_session.state == TracingSession::STARTED)
         StartDataSourceInstance(producer, &tracing_session, ds_inst);
+    }
+    // Check if producer has to be attached to a ProtoVM
+    if (desc.has_protovm_program()) {
+      auto ds_config =
+          std::find_if(tracing_session.config.data_sources().cbegin(),
+                       tracing_session.config.data_sources().cend(),
+                       [&desc](const TraceConfig::DataSource& ds_config) {
+                         return ds_config.config().name() == desc.name();
+                       });
+      if (ds_config != tracing_session.config.data_sources().cend()) {
+        BufferID buffer =
+            tracing_session.buffers_index[ds_config->config().target_buffer()];
+        MaybeSetUpProtoVm(*ds_config, desc, buffer, producer_id);
+      }
     }
   }  // for(iter : tracing_sessions_)
 }
@@ -3671,7 +3790,7 @@ TraceBuffer* TracingServiceImpl::GetBufferByID(BufferID buffer_id) {
   auto buf_iter = buffers_.find(buffer_id);
   if (buf_iter == buffers_.end())
     return nullptr;
-  return buf_iter->second.get();
+  return buf_iter->second.buffer.get();
 }
 
 void TracingServiceImpl::OnStartTriggersTimeout(TracingSessionID tsid) {
@@ -3700,39 +3819,47 @@ void TracingServiceImpl::OnStartTriggersTimeout(TracingSessionID tsid) {
 
 void TracingServiceImpl::UpdateMemoryGuardrail() {
 #if PERFETTO_BUILDFLAG(PERFETTO_WATCHDOG)
-  uint64_t total_buffer_bytes = 0;
+  uint64_t total_bytes = 0;
 
   // Sum up all the shared memory buffers.
   for (const auto& id_to_producer : producers_) {
     if (id_to_producer.second->shared_memory())
-      total_buffer_bytes += id_to_producer.second->shared_memory()->size();
+      total_bytes += id_to_producer.second->shared_memory()->size();
   }
 
-  // Sum up all the trace buffers.
-  for (const auto& id_to_buffer : buffers_) {
-    total_buffer_bytes += id_to_buffer.second->size();
-    if (id_to_buffer.second->buf_type() == TraceBuffer::kV1WithV2Shadow) {
+  // Sum up all the trace buffers and ProtoVMs.
+  for (const auto& [buffer_id, buffer_and_vms] : buffers_) {
+    total_bytes += buffer_and_vms.buffer->size();
+    if (buffer_and_vms.buffer->buf_type() == TraceBuffer::kV1WithV2Shadow) {
       // kV1WithV2Shadow encapsulates both v1 and v2. Allow 2x budget.
-      total_buffer_bytes += id_to_buffer.second->size();
+      total_bytes += buffer_and_vms.buffer->size();
+    }
+    for (const auto& vm : buffer_and_vms.vms) {
+      PERFETTO_DCHECK(vm->instance);
+      total_bytes += vm->instance->GetMemoryUsageBytes();
     }
   }
 
-  // Sum up all the cloned traced buffers.
+  // Sum up all the cloned traced buffers and ProtoVMs.
   for (const auto& id_to_ts : tracing_sessions_) {
     const TracingSession& ts = id_to_ts.second;
     for (const auto& id_to_clone_op : ts.pending_clones) {
       const PendingClone& clone_op = id_to_clone_op.second;
-      for (const std::unique_ptr<TraceBuffer>& buf : clone_op.buffers) {
-        if (buf) {
-          total_buffer_bytes += buf->size();
+      for (const BufferAndProtoVms& buf_and_vms : clone_op.buffer_and_vms) {
+        if (buf_and_vms.buffer) {
+          total_bytes += buf_and_vms.buffer->size();
+        }
+        for (const auto& vm : buf_and_vms.vms) {
+          PERFETTO_DCHECK(vm->instance);
+          total_bytes += vm->instance->GetMemoryUsageBytes();
         }
       }
     }
   }
 
-  // Set the guard rail to 32MB + the sum of all the buffers over a 30 second
-  // interval.
-  uint64_t guardrail = base::kWatchdogDefaultMemorySlack + total_buffer_bytes;
+  // Set the guard rail to 32MB + the sum of all the buffers and ProtoVMs over a
+  // 30 second interval.
+  uint64_t guardrail = base::kWatchdogDefaultMemorySlack + total_bytes;
   base::Watchdog::GetInstance()->SetMemoryLimit(guardrail, 30 * 1000);
 #endif
 }
@@ -4110,18 +4237,24 @@ void TracingServiceImpl::EmitTraceProvenance(
       continue;
     auto* buffer_proto = provenance->add_buffers();
     for (auto it = buf->writer_stats().GetIterator(); it; ++it) {
-      ProducerID p;
-      WriterID w;
-      GetProducerAndWriterID(it.key(), &p, &w);
-      // TODO(primiano): afaiu the statement below breaks for disconnected
-      // producers, as GetProducer() returns nullptr. What about we change the
-      // buffer stats key into a tuple<MachineID, ProducerID, WriterID>?
-      MachineID m = GetProducer(p)->client_identity().machine_id();
+      ProducerID producer_id;
+      WriterID writer_id;
+      GetProducerAndWriterID(it.key(), &producer_id, &writer_id);
+      ProducerEndpointImpl* producer = GetProducer(producer_id);
+      // TODO(primiano): here we default to kDefaultMachineID for disconnected
+      // producers. Alternatively we can refactor the writer stats key to
+      // include the machine ID (e.g. MachineAndProducerAndWriterID instead of
+      // ProducerAndWriterID)
+      MachineID machine_id = producer ? producer->client_identity().machine_id()
+                                      : kDefaultMachineID;
       auto* sequence_proto = buffer_proto->add_sequences();
-      sequence_proto->set_id(tracing_session->GetPacketSequenceID(m, p, w));
-      sequence_proto->set_producer_id(static_cast<int32_t>(p));
+      sequence_proto->set_id(tracing_session->GetPacketSequenceID(
+          machine_id, producer_id, writer_id));
+      sequence_proto->set_producer_id(static_cast<int32_t>(producer_id));
     }
   }
+  packet->set_trusted_uid(static_cast<int32_t>(uid_));
+  packet->set_trusted_packet_sequence_id(kServicePacketSequenceID);
   SerializeAndAppendPacket(packets, packet.SerializeAsArray());
 }
 
@@ -4266,6 +4399,47 @@ void TracingServiceImpl::MaybeEmitRemoteClockSync(
   }
 
   tracing_session->did_emit_remote_clock_sync_ = true;
+}
+
+void TracingServiceImpl::MaybeEmitProtoVmInstances(
+    TracingSession* tracing_session,
+    std::vector<TracePacket>* packets) {
+  if (tracing_session->did_emit_protovm_instances_)
+    return;
+
+  bool has_proto_vms = false;
+  protozero::HeapBuffered<protos::pbzero::TracePacket> packet;
+  auto* packet_vms = packet->set_protovms();
+
+  for (auto buffer_id : tracing_session->buffers_index) {
+    auto it = buffers_.find(buffer_id);
+    PERFETTO_CHECK(it != buffers_.cend());
+    for (const std::unique_ptr<Vm>& vm : it->second.vms) {
+      auto* vm_instance = packet_vms->add_instance();
+      vm_instance->AppendString(
+          protos::pbzero::TracePacket::ProtoVms::Instance::kProgramFieldNumber,
+          vm->instance->SerializeProgram());
+      vm_instance->AppendString(
+          protos::pbzero::TracePacket::ProtoVms::Instance::kStateFieldNumber,
+          vm->instance->SerializeIncrementalState());
+      vm_instance->set_memory_limit_kb(vm->memory_limit_kb);
+      for (const auto [producer_id, prod_vm] : it->second.producer_to_vm) {
+        if (prod_vm != vm.get()) {
+          continue;
+        }
+        vm_instance->add_producer_id(producer_id);
+      }
+      has_proto_vms = true;
+    }
+  }
+
+  if (has_proto_vms) {
+    packet->set_trusted_uid(static_cast<int32_t>(uid_));
+    packet->set_trusted_packet_sequence_id(kServicePacketSequenceID);
+    SerializeAndAppendPacket(packets, packet.SerializeAsArray());
+  }
+
+  tracing_session->did_emit_protovm_instances_ = true;
 }
 
 void TracingServiceImpl::MaybeEmitCloneTrigger(
@@ -4440,7 +4614,7 @@ base::Status TracingServiceImpl::FlushAndCloneSession(
       continue;
     auto buf_iter = buffers_.find(src_buf_id);
     PERFETTO_CHECK(buf_iter != buffers_.end());
-    std::unique_ptr<TraceBuffer>& buf = buf_iter->second;
+    std::unique_ptr<TraceBuffer>& buf = buf_iter->second.buffer;
 
     // No need to reset the buffer if nothing has been written into it yet.
     // This is the canonical case if producers behive nicely and don't timeout
@@ -4485,7 +4659,7 @@ base::Status TracingServiceImpl::FlushAndCloneSession(
   clone_op.pending_flush_cnt = 0;
   // Pre-initialize these vectors just as an optimization to avoid reallocations
   // in DoCloneBuffers().
-  clone_op.buffers.reserve(session->buffers_index.size());
+  clone_op.buffer_and_vms.reserve(session->buffers_index.size());
   clone_op.buffer_cloned_timestamps.reserve(session->buffers_index.size());
   clone_op.weak_consumer = weak_consumer;
   clone_op.skip_trace_filter = args.skip_trace_filter;
@@ -4578,10 +4752,11 @@ void TracingServiceImpl::OnFlushDoneForClone(TracingSessionID tsid,
   base::Status result;
   base::Uuid uuid;
 
-  // First clone the flushed TraceBuffer(s). This can fail because of ENOMEM. If
-  // it happens bail out early before creating any session.
-  if (!DoCloneBuffers(*src, buf_ids, &clone_op)) {
-    result = PERFETTO_SVC_ERR("Buffer allocation failed");
+  // First clone the flushed TraceBuffer(s) and the proto VMs incremental states
+  // corresponding to the buffers. This can fail because of ENOMEM. If it
+  // happens bail out early before creating any session.
+  if (!DoCloneBuffersAndProtoVms(*src, buf_ids, &clone_op)) {
+    result = PERFETTO_SVC_ERR("Buffers and VMs clone failed");
   }
 
   bool was_write_into_file = false;
@@ -4599,7 +4774,7 @@ void TracingServiceImpl::OnFlushDoneForClone(TracingSessionID tsid,
     if (clone_op.weak_consumer) {
       was_write_into_file = static_cast<bool>(clone_op.output_file_fd);
       result = FinishCloneSession(
-          &*clone_op.weak_consumer, tsid, std::move(clone_op.buffers),
+          &*clone_op.weak_consumer, tsid, std::move(clone_op.buffer_and_vms),
           std::move(clone_op.buffer_cloned_timestamps),
           clone_op.skip_trace_filter, !clone_op.flush_failed,
           clone_op.clone_trigger, &uuid, clone_op.clone_started_timestamp_ns,
@@ -4616,11 +4791,12 @@ void TracingServiceImpl::OnFlushDoneForClone(TracingSessionID tsid,
   UpdateMemoryGuardrail();
 }
 
-bool TracingServiceImpl::DoCloneBuffers(const TracingSession& src,
-                                        const std::set<BufferID>& buf_ids,
-                                        PendingClone* clone_op) {
+bool TracingServiceImpl::DoCloneBuffersAndProtoVms(
+    const TracingSession& src,
+    const std::set<BufferID>& buf_ids,
+    PendingClone* clone_op) {
   PERFETTO_DCHECK(src.num_buffers() == src.config.buffers().size());
-  clone_op->buffers.resize(src.buffers_index.size());
+  clone_op->buffer_and_vms.resize(src.buffers_index.size());
   clone_op->buffer_cloned_timestamps.resize(src.buffers_index.size());
 
   int64_t now = clock_->GetBootTimeNs().count();
@@ -4631,7 +4807,7 @@ bool TracingServiceImpl::DoCloneBuffers(const TracingSession& src,
       continue;
     auto buf_iter = buffers_.find(src_buf_id);
     PERFETTO_CHECK(buf_iter != buffers_.end());
-    std::unique_ptr<TraceBuffer>& src_buf = buf_iter->second;
+    std::unique_ptr<TraceBuffer>& src_buf = buf_iter->second.buffer;
     std::unique_ptr<TraceBuffer> new_buf;
     if (src.config.buffers()[buf_idx].transfer_on_clone()) {
       const auto buf_policy = src_buf->overwrite_policy();
@@ -4660,7 +4836,27 @@ bool TracingServiceImpl::DoCloneBuffers(const TracingSession& src,
     if (!new_buf.get()) {
       return false;
     }
-    clone_op->buffers[buf_idx] = std::move(new_buf);
+
+    std::map<Vm*, Vm*> orig_to_new_vm;
+    std::vector<std::unique_ptr<Vm>> new_vms;
+    new_vms.reserve(buf_iter->second.vms.size());
+    for (const std::unique_ptr<Vm>& orig_vm : buf_iter->second.vms) {
+      auto new_vm = std::make_unique<Vm>();
+      new_vm->instance = orig_vm->instance->CloneReadOnly();
+      new_vm->data_source_name = orig_vm->data_source_name;
+      new_vm->program_version = orig_vm->program_version;
+      new_vm->memory_limit_kb = orig_vm->memory_limit_kb;
+      new_vms.push_back(std::move(new_vm));
+      orig_to_new_vm[orig_vm.get()] = new_vms.back().get();
+    }
+    std::multimap<ProducerID, Vm*> new_producer_to_vm;
+    for (auto [producer_id, orig_vm] : buf_iter->second.producer_to_vm) {
+      Vm* new_vm = orig_to_new_vm[orig_vm];
+      new_producer_to_vm.emplace(producer_id, new_vm);
+    }
+    clone_op->buffer_and_vms[buf_idx] = {std::move(new_buf), std::move(new_vms),
+                                         std::move(new_producer_to_vm)};
+
     clone_op->buffer_cloned_timestamps[buf_idx] = now;
   }
   return true;
@@ -4669,7 +4865,7 @@ bool TracingServiceImpl::DoCloneBuffers(const TracingSession& src,
 base::Status TracingServiceImpl::FinishCloneSession(
     ConsumerEndpointImpl* consumer,
     TracingSessionID src_tsid,
-    std::vector<std::unique_ptr<TraceBuffer>> buf_snaps,
+    std::vector<BufferAndProtoVms> buf_and_vm_snaps,
     std::vector<int64_t> buf_cloned_timestamps,
     bool skip_trace_filter,
     bool final_flush_outcome,
@@ -4692,15 +4888,23 @@ base::Status TracingServiceImpl::FinishCloneSession(
         "The consumer is already attached to another tracing session");
   }
 
+  PERFETTO_CHECK(std::all_of(
+      buf_and_vm_snaps.cbegin(), buf_and_vm_snaps.cend(),
+      [](const BufferAndProtoVms& buf_and_vms) {
+        bool buf_not_null = buf_and_vms.buffer != nullptr;
+        bool vms_not_null =
+            std::all_of(buf_and_vms.vms.cbegin(), buf_and_vms.vms.cend(),
+                        [](const std::unique_ptr<Vm>& vm) {
+                          return vm->instance != nullptr;
+                        });
+        return buf_not_null && vms_not_null;
+      }));
+
   std::vector<BufferID> buf_ids =
-      buffer_ids_.AllocateMultiple(buf_snaps.size());
-  if (buf_ids.size() != buf_snaps.size()) {
+      buffer_ids_.AllocateMultiple(buf_and_vm_snaps.size());
+  if (buf_ids.size() != buf_and_vm_snaps.size()) {
     return PERFETTO_SVC_ERR("Buffer id allocation failed");
   }
-
-  PERFETTO_CHECK(std::none_of(
-      buf_snaps.begin(), buf_snaps.end(),
-      [](const std::unique_ptr<TraceBuffer>& buf) { return buf == nullptr; }));
 
   const TracingSessionID tsid = ++last_tracing_session_id_;
   TracingSession* cloned_session =
@@ -4720,15 +4924,14 @@ base::Status TracingServiceImpl::FinishCloneSession(
   cloned_session->trace_uuid.set_lsb(orig_uuid_lsb);
   *new_uuid = cloned_session->trace_uuid;
 
-  for (size_t i = 0; i < buf_snaps.size(); i++) {
+  for (size_t i = 0; i < buf_and_vm_snaps.size(); i++) {
     BufferID buf_global_id = buf_ids[i];
-    std::unique_ptr<TraceBuffer>& buf = buf_snaps[i];
     // This is only needed for transfer_on_clone. Other buffers are already
     // marked as read-only by CloneReadOnly(). We cannot do this early because
     // in case of an allocation failure we will put std::move() the original
     // buffer back in its place and in that case should not be made read-only.
-    buf->set_read_only();
-    buffers_.emplace(buf_global_id, std::move(buf));
+    buf_and_vm_snaps[i].buffer->set_read_only();
+    buffers_.emplace(buf_global_id, std::move(buf_and_vm_snaps[i]));
     cloned_session->buffers_index.emplace_back(buf_global_id);
   }
   UpdateMemoryGuardrail();
@@ -4792,6 +4995,75 @@ base::Status TracingServiceImpl::FinishCloneSession(
   }
 
   return base::OkStatus();
+}
+
+void TracingServiceImpl::OnTracePacketOverwrite(
+    const BufferAndProtoVms& buffer_and_vms,
+    const TracePacket& packet,
+    ProducerID producer_id) {
+  auto [vm_begin, vm_end] =
+      buffer_and_vms.producer_to_vm.equal_range(producer_id);
+  if (vm_begin == vm_end) {
+    return;
+  }
+  // Re-write packet into continguous memory to be used as ProtoVM patch
+  protovm_patch_.resize(packet.size());
+  uint64_t pos = 0;
+  // TODO(primiano): can we expect packet.slices().size() == 1 very often? I
+  // think I'll change this code to run the loop and make the copy only when
+  // there are multiple slices.
+  for (const auto& slice : packet.slices()) {
+    std::memcpy(protovm_patch_.data() + pos, slice.start, slice.size);
+    pos += slice.size;
+  }
+  protozero::ConstBytes patch{reinterpret_cast<uint8_t*>(protovm_patch_.data()),
+                              protovm_patch_.size()};
+  // Try to apply ProtoVM patch
+  /*
+  TODO(primiano): here our original idea was to loop through the possible
+  ProtoVMs for this producer and stop as soon as we find one that doesn't error.
+
+  This approach starts to feel a a bit brittle to me considering that we also
+  decided that the VM program should take care of writing the timestamp into the
+  incremental state packet.
+
+  So we would have programs with these kind of instructions:
+    1. Copy patch.timestamp -> state.timestamp
+        (succeeds with any packet we attempt to use as patch)
+    2. Read patch.surfaceflinger.field_X and do something
+        (succeeds only when the patch is an actual SF packet with field_X)
+    3. Read patch.surfaceflinger.field_Y and do something
+        (succeeds only when the patch is an actual SF packet with field_Y)
+
+  meaning, the VM somehow should know that instruction 1 will always succeed and
+  it should return:
+  - OK when either instruction 2 or 3 succeed
+  - ERROR when both instruction 2 and 3 fail
+
+  Two solutions on top of my mind:
+
+  1. Let the service set "state.timestamp". Thus we remove instruction 1. from
+  the program and we can let the VM error when all the instructions fails.
+
+  2. Advertive the processed packet field numbers (packet.surfaceflinger in this
+  example) in the ProtoVM config. So the service knows wich packet's field is
+  required to process a patch with a given VM. This would also be beneficial for
+  performance, as the service could first read the field number from the
+  fragmented TracePacket and perform the defragmentation (see loop above) only
+  if there is actually a VM that can process the packet.
+  */
+  for (auto vm = vm_begin; vm != vm_end; ++vm) {
+    auto status = vm->second->instance->ApplyPatch(patch);
+    if (status.IsOk()) {
+      break;
+    }
+    if (status.IsAbort()) {
+      // TODO(primiano): can we do something more here? I am thinking about
+      // triggering a field upload containing the stacktrace?
+      PERFETTO_ELOG("ProtoVM abort while applying patch. Stacktrace:\n%s",
+                    base::Join(status.stacktrace(), "\n").c_str());
+    }
+  }
 }
 
 }  // namespace tracing_service

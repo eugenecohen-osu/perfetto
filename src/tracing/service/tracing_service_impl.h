@@ -206,6 +206,11 @@ class TracingServiceImpl : public TracingService {
                                       const RegisteredDataSource&,
                                       TracingSession*);
 
+  void MaybeSetUpProtoVm(const TraceConfig::DataSource&,
+                         const DataSourceDescriptor&,
+                         BufferID,
+                         ProducerID);
+
   // Returns the next available ProducerID that is not in |producers_|.
   ProducerID GetNextProducerID();
 
@@ -266,6 +271,7 @@ class TracingServiceImpl : public TracingService {
   void MaybeEmitCloneTrigger(TracingSession*, std::vector<TracePacket>*);
   void MaybeEmitReceivedTriggers(TracingSession*, std::vector<TracePacket>*);
   void MaybeEmitRemoteClockSync(TracingSession*, std::vector<TracePacket>*);
+  void MaybeEmitProtoVmInstances(TracingSession*, std::vector<TracePacket>*);
   void MaybeNotifyAllDataSourcesStarted(TracingSession*);
   void OnFlushTimeout(TracingSessionID, FlushRequestID, FlushFlags);
   void OnDisableTracingTimeout(TracingSessionID);
@@ -288,12 +294,12 @@ class TracingServiceImpl : public TracingService {
   std::map<ProducerID, std::vector<DataSourceInstanceID>>
   GetFlushableDataSourceInstancesForBuffers(TracingSession*,
                                             const std::set<BufferID>&);
-  bool DoCloneBuffers(const TracingSession&,
-                      const std::set<BufferID>&,
-                      PendingClone*);
+  bool DoCloneBuffersAndProtoVms(const TracingSession&,
+                                 const std::set<BufferID>&,
+                                 PendingClone*);
   base::Status FinishCloneSession(ConsumerEndpointImpl*,
                                   TracingSessionID,
-                                  std::vector<std::unique_ptr<TraceBuffer>>,
+                                  std::vector<BufferAndProtoVms>,
                                   std::vector<int64_t> buf_cloned_timestamps,
                                   bool skip_filter,
                                   bool final_flush_outcome,
@@ -348,6 +354,9 @@ class TracingServiceImpl : public TracingService {
   size_t PurgeExpiredAndCountTriggerInWindow(int64_t now_ns,
                                              uint64_t trigger_name_hash);
   void StopOnDurationMsExpiry(TracingSessionID);
+  void OnTracePacketOverwrite(const BufferAndProtoVms&,
+                              const TracePacket&,
+                              ProducerID producer_id);
 
   std::unique_ptr<tracing_service::Clock> clock_;
   std::unique_ptr<tracing_service::Random> random_;
@@ -367,7 +376,7 @@ class TracingServiceImpl : public TracingService {
   std::map<ProducerID, ProducerEndpointImpl*> producers_;
   std::map<RelayClientID, RelayEndpointImpl*> relay_clients_;
   std::map<TracingSessionID, TracingSession> tracing_sessions_;
-  std::map<BufferID, std::unique_ptr<TraceBuffer>> buffers_;
+  std::map<BufferID, BufferAndProtoVms> buffers_;
   std::map<std::string, int64_t> session_to_last_trace_s_;
 
   // Contains timestamps of triggers.
@@ -384,6 +393,13 @@ class TracingServiceImpl : public TracingService {
   // Stats.
   uint64_t chunks_discarded_ = 0;
   uint64_t patches_discarded_ = 0;
+
+  // Storage used to re-write overwritten packets (from TBv2) into contiguous
+  // memory to be used as ProtoVM patches (must be continguous to be decoded
+  // with protozero). Note that this is a member variable (instead of local) so
+  // that the memory is re-used across OnTracePacketOvewrite() callbacks, thus
+  // involving allocations only when the storage needs to be expanded.
+  std::string protovm_patch_;
 
   PERFETTO_THREAD_CHECKER(thread_checker_)
 
