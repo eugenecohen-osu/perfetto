@@ -1,0 +1,51 @@
+.chart-container {
+  position: relative;
+  border: 1px solid var(--pf-color-border);
+  padding: 8px;
+  background: var(--pf-color-background);
+}
+
+.chart-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  transition: all 0.2s ease;
+}
+
+.chart-header.has-active-filter {
+  background: steelblue;
+  color: white;
+}
+
+.chart-title {
+  font-weight: bold;
+}
+
+.chart-canvas {
+  width: 100%;
+  height: 400px;
+  display: block;
+}
+
+.chart-loading {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.chart-actions button {
+  margin-right: 4px;
+}
+
+.in-dark-mode .chart-container {
+  --chart-color-primary: #ffffff;
+  --chart-color-secondary: #aaaaaa;
+  --chart-color-background: #222222;
+  --chart-color-grid: #444444;
+}
