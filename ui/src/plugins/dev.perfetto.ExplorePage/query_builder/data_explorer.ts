@@ -20,6 +20,7 @@ import {
   ColumnSchema,
   SchemaRegistry,
 } from '../../../components/widgets/datagrid/datagrid_schema';
+import {Column} from '../../../components/widgets/datagrid/model';
 import {Button, ButtonVariant} from '../../../widgets/button';
 import {Spinner} from '../../../widgets/spinner';
 import {Switch} from '../../../widgets/switch';
@@ -77,6 +78,8 @@ export interface DataExplorerAttrs {
     filter: UIFilter | UIFilter[],
     filterOperator?: 'AND' | 'OR',
   ) => void;
+  readonly onColumnAdd?: (column: Column) => void;
+  readonly canAddColumnForField?: (field: string) => boolean;
 }
 
 // Create cell renderer for timestamp columns
@@ -341,6 +344,11 @@ export class DataExplorer implements m.ClassComponent<DataExplorerAttrs> {
 
       // Build schema directly
       const columnSchema: ColumnSchema = {};
+      const schema: SchemaRegistry = {data: columnSchema};
+
+      // Get sqlModules from node state (if available)
+      const {sqlModules} = attrs.node.state;
+
       for (const c of attrs.response.columns) {
         let cellRenderer: CellRenderer | undefined;
         let columnType: ColumnType | undefined;
@@ -361,11 +369,38 @@ export class DataExplorer implements m.ClassComponent<DataExplorerAttrs> {
           else if (columnInfo.type === 'DURATION') {
             cellRenderer = createDurationCellRenderer(attrs.trace);
           }
+
+          // For joinid columns, add a SchemaRef to the target table
+          if (
+            columnInfo.column.type?.kind === 'joinid' &&
+            sqlModules !== undefined
+          ) {
+            const targetTableName = columnInfo.column.type.source.table;
+            const targetTable = sqlModules.getTable(targetTableName);
+            if (targetTable !== undefined) {
+              // Create a schema for the target table if it doesn't exist
+              const targetSchemaName = `__joinid_${targetTableName}`;
+              if (schema[targetSchemaName] === undefined) {
+                const targetSchema: ColumnSchema = {};
+                for (const col of targetTable.columns) {
+                  targetSchema[col.name] = {
+                    columnType: col.type ? getColumnType(col.type) : undefined,
+                  };
+                }
+                schema[targetSchemaName] = targetSchema;
+              }
+              // Add SchemaRef from this column to the target table schema
+              columnSchema[c] = {
+                ref: targetSchemaName,
+                title: c,
+              };
+              continue;
+            }
+          }
         }
 
         columnSchema[c] = {cellRenderer, columnType};
       }
-      const schema: SchemaRegistry = {data: columnSchema};
 
       return [
         warning,
@@ -380,6 +415,7 @@ export class DataExplorer implements m.ClassComponent<DataExplorerAttrs> {
           data: attrs.dataSource,
           enablePivotControls: false,
           structuredQueryCompatMode: true,
+          canRemoveColumns: false,
           // We don't actually want the datagrid to display or apply any filters
           // to the datasource itself, so we define this but fix it as an empty
           // array.
@@ -417,6 +453,8 @@ export class DataExplorer implements m.ClassComponent<DataExplorerAttrs> {
             }
             attrs.onchange?.();
           },
+          onColumnAdd: attrs.onColumnAdd,
+          canAddColumnForField: attrs.canAddColumnForField,
         }),
       ];
     }

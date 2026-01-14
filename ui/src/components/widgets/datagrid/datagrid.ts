@@ -174,6 +174,27 @@ export interface DataGridAttrs {
   readonly onColumnsChanged?: (columns: readonly Column[]) => void;
 
   /**
+   * Called when a column is added.
+   */
+  readonly onColumnAdd?: (column: Column) => void;
+
+  /**
+   * Called when a column is removed.
+   */
+  readonly onColumnRemove?: (column: Column) => void;
+
+  /**
+   * Callback to determine if "Add column" should be enabled for a given column.
+   * If not provided, "Add column" is enabled for all columns with schema refs.
+   */
+  readonly canAddColumnForField?: (field: string) => boolean;
+
+  /**
+   * Whether columns can be removed. Defaults to true.
+   */
+  readonly canRemoveColumns?: boolean;
+
+  /**
    * Array of filters to apply to the data - can operate in controlled or
    * uncontrolled mode.
    *
@@ -626,8 +647,12 @@ export class DataGrid implements m.ClassComponent<DataGridAttrs> {
   }
 
   private removeColumn(colId: string, attrs: DataGridAttrs): void {
+    const removedColumn = this.columns.find((c) => c.id === colId);
     const newColumns = this.columns.filter((c) => c.id !== colId);
     this.columns = newColumns;
+    if (removedColumn !== undefined) {
+      attrs.onColumnRemove?.(removedColumn);
+    }
     attrs.onColumnsChanged?.(newColumns);
   }
 
@@ -647,11 +672,13 @@ export class DataGrid implements m.ClassComponent<DataGridAttrs> {
     attrs: DataGridAttrs,
     afterIndex?: number,
   ): void {
+    const newColumn: Column = {id: shortUuid(), field};
     const newColumns = [...this.columns];
     const insertIndex =
       afterIndex !== undefined ? afterIndex + 1 : newColumns.length;
-    newColumns.splice(insertIndex, 0, {id: shortUuid(), field});
+    newColumns.splice(insertIndex, 0, newColumn);
     this.columns = newColumns;
+    attrs.onColumnAdd?.(newColumn);
     attrs.onColumnsChanged?.(newColumns);
   }
 
@@ -1221,8 +1248,13 @@ export class DataGrid implements m.ClassComponent<DataGridAttrs> {
           }),
         m(MenuDivider),
         m(ColumnMenu, {
+          canAdd: true,
+          canAddColumnForField: attrs.canAddColumnForField,
           canRemove: this.columns.length > 1,
-          onRemove: () => this.removeColumn(colId, attrs),
+          onRemove:
+            attrs.canRemoveColumns ?? true
+              ? () => this.removeColumn(colId, attrs)
+              : undefined,
           schema,
           rootSchema,
           visibleColumns: this.columns.map((c) => c.field),

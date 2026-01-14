@@ -127,6 +127,7 @@ import {NodeIssues} from './node_issues';
 import {DataExplorerEmptyState, RoundActionButton} from './widgets';
 import {UIFilter} from './operations/filter';
 import {QueryExecutionService} from './query_execution_service';
+import {Column} from '../../../components/widgets/datagrid/model';
 import {ResizeHandle} from '../../../widgets/resize_handle';
 import {getAllDownstreamNodes} from './graph_utils';
 import {Popup, PopupPosition} from '../../../widgets/popup';
@@ -191,6 +192,8 @@ export interface BuilderAttrs {
     filter: UIFilter | UIFilter[],
     filterOperator?: 'AND' | 'OR',
   ) => void;
+  readonly onColumnAdd?: (node: QueryNode, column: Column) => void;
+  readonly canAddColumnForField?: (node: QueryNode, field: string) => boolean;
 
   // Import / Export JSON
   readonly onImport: () => void;
@@ -387,6 +390,12 @@ export class Builder implements m.ClassComponent<BuilderAttrs> {
             onFilterAdd: (filter, filterOperator) => {
               attrs.onFilterAdd(selectedNode, filter, filterOperator);
             },
+            onColumnAdd: attrs.onColumnAdd
+              ? (column) => attrs.onColumnAdd(selectedNode, column)
+              : undefined,
+            canAddColumnForField: attrs.canAddColumnForField
+              ? (field) => attrs.canAddColumnForField(selectedNode, field)
+              : undefined,
             isFullScreen:
               this.drawerVisibility === DrawerPanelVisibility.FULLSCREEN,
             onFullScreenToggle: () => {
