@@ -61,6 +61,8 @@ class PERFETTO_EXPORT_COMPONENT TracePacket {
   // will be valid only as long as the original buffer is valid.
   void AddSlice(const void* start, size_t size);
 
+  void Clear();
+
   // Total size of all slices.
   size_t size() const { return size_; }
 

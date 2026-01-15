@@ -34,6 +34,7 @@
 #include "perfetto/ext/tracing/core/basic_types.h"
 #include "perfetto/ext/tracing/core/client_identity.h"
 #include "perfetto/ext/tracing/core/slice.h"
+#include "perfetto/ext/tracing/core/trace_packet.h"
 #include "perfetto/ext/tracing/core/trace_stats.h"
 #include "src/tracing/service/histogram.h"
 #include "src/tracing/service/trace_buffer.h"
@@ -372,10 +373,14 @@ class TraceBufferV2 : public TraceBuffer {
   using OverwritePolicy = TraceBuffer::OverwritePolicy;
   using Patch = TraceBuffer::Patch;
   using PacketSequenceProperties = TraceBuffer::PacketSequenceProperties;
+  using PacketOverwriteCallback =
+      std::function<void(const TracePacket&, ProducerID)>;
 
   // Can return nullptr if the memory allocation fails.
-  static std::unique_ptr<TraceBufferV2> Create(size_t size_in_bytes,
-                                               OverwritePolicy = kOverwrite);
+  static std::unique_ptr<TraceBufferV2> Create(
+      size_t size_in_bytes,
+      OverwritePolicy = kOverwrite,
+      PacketOverwriteCallback packet_overwrite_callback = {});
 
   // Copies a Chunk from a producer Shared Memory Buffer into the trace buffer.
   // |src| points to the first packet in the SharedMemoryABI's chunk shared with
@@ -495,7 +500,7 @@ class TraceBufferV2 : public TraceBuffer {
   friend class internal::ChunkSeqReader;
   friend class internal::ChunkSeqIterator;
 
-  explicit TraceBufferV2(OverwritePolicy);
+  explicit TraceBufferV2(OverwritePolicy, PacketOverwriteCallback);
   TraceBufferV2(const TraceBufferV2&) = delete;
   TraceBufferV2& operator=(const TraceBufferV2&) = delete;
 
@@ -596,6 +601,14 @@ class TraceBufferV2 : public TraceBuffer {
   // bugs in the producers. This is for tests that feed malicious inputs and
   // hence mimic a buggy producer.
   bool suppress_client_dchecks_for_testing_ = false;
+
+  // Used to collect slices of the overwritten packet. Note that this is a
+  // member variable (instead of local) so that the memory (internal
+  // std::vector<Slice>) is re-used across overwritten packets, thus involving
+  // allocations only when the vector needs to be expanded (in practice only a
+  // few times during the initial iterations).
+  TracePacket overwritten_packet_;
+  PacketOverwriteCallback packet_overwrite_callback_;
 };
 
 }  // namespace perfetto

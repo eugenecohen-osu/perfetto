@@ -18,9 +18,9 @@
 
 #include "perfetto/base/logging.h"
 #include "perfetto/ext/base/utils.h"
+#include "perfetto/ext/tracing/core/basic_types.h"
 #include "perfetto/ext/tracing/core/client_identity.h"
 #include "perfetto/ext/tracing/core/shared_memory_abi.h"
-#include "perfetto/ext/tracing/core/trace_packet.h"
 #include "perfetto/protozero/proto_utils.h"
 
 // Set manually when debugging test failures.
@@ -330,6 +330,7 @@ bool ChunkSeqReader::ReadNextPacketInSeqOrder(TracePacket* out_packet) {
       frag_iter_ = FragIterator(next_chunk);
       continue;
     }
+
     Frag& frag = *maybe_frag;
     switch (frag.type) {
       case Frag::kFragWholePacket:
@@ -539,19 +540,25 @@ ChunkSeqReader::FragReassemblyResult ChunkSeqReader::ReassembleFragmentedPacket(
 // +---------------------------------------------------------------------------+
 
 // static
-std::unique_ptr<TraceBufferV2> TraceBufferV2::Create(size_t size_in_bytes,
-                                                     OverwritePolicy pol) {
+std::unique_ptr<TraceBufferV2> TraceBufferV2::Create(
+    size_t size_in_bytes,
+    OverwritePolicy pol,
+    PacketOverwriteCallback packet_overwrite_callback) {
   // The size and alignment of TBChunk have implications on the memory
   // efficiency.
   static_assert(sizeof(TBChunk) == 16);
   static_assert(alignof(TBChunk) == 4);
-  std::unique_ptr<TraceBufferV2> trace_buffer(new TraceBufferV2(pol));
+  std::unique_ptr<TraceBufferV2> trace_buffer(
+      new TraceBufferV2(pol, std::move(packet_overwrite_callback)));
   if (!trace_buffer->Initialize(size_in_bytes))
     return nullptr;
   return trace_buffer;
 }
 
-TraceBufferV2::TraceBufferV2(OverwritePolicy pol) : overwrite_policy_(pol) {}
+TraceBufferV2::TraceBufferV2(OverwritePolicy pol,
+                             PacketOverwriteCallback packet_overwrite_callback)
+    : overwrite_policy_(pol),
+      packet_overwrite_callback_(std::move(packet_overwrite_callback)) {}
 
 bool TraceBufferV2::Initialize(size_t size) {
   size = base::AlignUp(std::max(size, size_t(1)), 4096);
@@ -916,14 +923,20 @@ void TraceBufferV2::DeleteNextChunksFor(size_t bytes_to_clear) {
     ChunkSeqReader csr(this, chunk, ChunkSeqReader::kEraseMode);
     bool has_cleared_unconsumed_fragments = false;
     for (;;) {
-      // TODO(keanmariotti): if we have a ProtoVM here we should pass a non-null
-      // TracePacket. But if we don't we should pass nullptr, as AddSlice() on
-      // TracePacket has significant overhead (due to hitting the allocator)
-      TracePacket* trace_packet = nullptr;
-      if (!csr.ReadNextPacketInSeqOrder(trace_packet))
-        break;
+      // If we have a ProtoVM, passes a non-null TracePacket to read back the
+      // overwritten packet. But if we don't have a ProtoVM passes a nullptr to
+      // reduce overhead.
+      if (packet_overwrite_callback_) {
+        overwritten_packet_.Clear();
+        if (!csr.ReadNextPacketInSeqOrder(&overwritten_packet_))
+          break;
+        packet_overwrite_callback_(overwritten_packet_, csr.seq()->producer_id);
+      } else {
+        if (!csr.ReadNextPacketInSeqOrder(nullptr))
+          break;
+      }
+
       has_cleared_unconsumed_fragments = true;
-      // TODO(keanmariotti): pass `trace_packet` to ProtoVM.
     }
 
     // In future this branch should become "&& !protovm_has_consumed_packet"
