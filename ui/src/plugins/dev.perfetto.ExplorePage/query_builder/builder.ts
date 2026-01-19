@@ -391,10 +391,11 @@ export class Builder implements m.ClassComponent<BuilderAttrs> {
               attrs.onFilterAdd(selectedNode, filter, filterOperator);
             },
             onColumnAdd: attrs.onColumnAdd
-              ? (column) => attrs.onColumnAdd(selectedNode, column)
+              ? (column) => attrs.onColumnAdd?.(selectedNode, column)
               : undefined,
             canAddColumnForField: attrs.canAddColumnForField
-              ? (field) => attrs.canAddColumnForField(selectedNode, field)
+              ? (field) =>
+                  attrs.canAddColumnForField?.(selectedNode, field) ?? true
               : undefined,
             isFullScreen:
               this.drawerVisibility === DrawerPanelVisibility.FULLSCREEN,
