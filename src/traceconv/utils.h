@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <stdint.h>
 
 #include "perfetto/base/build_config.h"
 #include "perfetto/ext/base/paged_memory.h"

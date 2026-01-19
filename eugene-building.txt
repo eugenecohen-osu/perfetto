@@ -1,0 +1,33 @@
+instructions from https://perfetto.dev/docs/contributing/build-instructions
+
+cloned repo
+
+installed ubuntu dependencies:
+ccache
+clang
+llvm
+lld
+python venv (can't recall exact command but look for suggestion when build fails)
+
+ran tools/install-build-deps
+
+configured with:
+tools/gn args out/linux64
+
+args:
+is_system_compiler = true
+is_hermetic_clang = false
+target_os = "linux"
+target_cpu = "arm64"
+
+ar = "llvm-ar"
+cc = "clang"
+cxx = "clang++"
+linker = "lld"
+
+generate with
+./tools/gn gen out/linux64
+
+built with:
+tools/ninja -C out/linux64
+
