@@ -384,7 +384,7 @@ TracingServiceImpl::ConnectProducer(Producer* producer,
 
   auto uid = client_identity.uid();
   if (lockdown_mode_ && uid != base::GetCurrentUserId()) {
-    PERFETTO_DLOG("Lockdown mode. Rejecting producer with UID %ld",
+    PERFETTO_DLOG("Lockdown mode. Rejecting producer with UID %lu",
                   static_cast<unsigned long>(uid));
     return nullptr;
   }
@@ -1480,7 +1480,7 @@ void TracingServiceImpl::StartDataSourceInstance(
 
   if (producer->IsAndroidProcessFrozen()) {
     PERFETTO_DLOG(
-        "skipping waiting of data source \"%s\" on producer \"%s\" (pid=%u) "
+        "skipping waiting of data source \"%s\" on producer \"%s\" (pid=%d) "
         "because it is frozen",
         instance->data_source_name.c_str(), producer->name_.c_str(),
         producer->pid());
@@ -3051,7 +3051,7 @@ void TracingServiceImpl::StopDataSourceInstance(ProducerEndpointImpl* producer,
   const DataSourceInstanceID ds_inst_id = instance->instance_id;
   if (producer->IsAndroidProcessFrozen()) {
     PERFETTO_DLOG(
-        "skipping waiting of data source \"%s\" on producer \"%s\" (pid=%u) "
+        "skipping waiting of data source \"%s\" on producer \"%s\" (pid=%d) "
         "because it is frozen",
         instance->data_source_name.c_str(), producer->name_.c_str(),
         producer->pid());
@@ -5037,7 +5037,7 @@ void TracingServiceImpl::ProducerEndpointImpl::CommitData(
     } else
       chunk = shmem_abi_.TryAcquireChunkForReading(page_idx, entry.chunk());
     if (!chunk.is_valid()) {
-      PERFETTO_DLOG("Asked to move chunk %d:%d, but it's not complete",
+      PERFETTO_DLOG("Asked to move chunk %u:%u, but it's not complete",
                     entry.page(), entry.chunk());
       continue;
     }

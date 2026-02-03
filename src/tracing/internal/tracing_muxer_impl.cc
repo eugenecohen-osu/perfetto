@@ -2523,7 +2523,7 @@ TracingMuxerImpl::CreateStartupTracingSession(
 
           PERFETTO_DLOG(
               "Setting up data source %s for startup tracing with target "
-              "buffer reservation %" PRIi32,
+              "buffer reservation %u",
               rds.descriptor.name().c_str(),
               backend.producer->last_startup_target_buffer_reservation_ + 1u);
           auto ds = SetupDataSourceImpl(
